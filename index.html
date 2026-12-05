@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#14120f">
+  <meta name="description" content="Peer-to-peer chat for devices on the same network. Static page, no account.">
+  <title>LAN Chat</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <script>
+    (function () {
+      var path = location.pathname;
+      if (path.endsWith("/") || /\.html$/i.test(path)) return;
+      location.replace(path + "/" + location.search + location.hash);
+    })();
+  </script>
+</head>
+<body>
+  <a class="skip" href="#draft">Skip to message</a>
+  <p id="announce" class="sr-only" aria-live="polite"></p>
+
+  <main id="view-lobby" class="lobby">
+    <section class="face" aria-labelledby="lobby-title">
+      <p class="mark">LAN Chat</p>
+      <h1 id="lobby-title">Chat with the other devices on this network.</h1>
+      <p class="lede">No account and no install. Share a room code. Messages and files go directly from browser to browser.</p>
+
+      <div class="field">
+        <label for="name">Your name</label>
+        <input id="name" name="nickname" autocomplete="nickname" maxlength="32" placeholder="Ada" required>
+        <p id="name-error" class="field-error" role="alert"></p>
+      </div>
+
+      <div class="field">
+        <label for="passphrase">Passphrase <span class="optional">optional</span></label>
+        <input id="passphrase" type="password" autocomplete="off" maxlength="200" placeholder="Leave blank for an open room">
+        <p class="hint">People need this as well as the room code. It encrypts chat and files in the browser.</p>
+      </div>
+
+      <div class="actions">
+        <button id="start-room" type="button">Start a room</button>
+      </div>
+
+      <div class="join">
+        <div class="field">
+          <label for="room-code">Room code</label>
+          <input id="room-code" autocapitalize="off" autocomplete="off" spellcheck="false" inputmode="text" placeholder="k7nqm-4px2r">
+        </div>
+        <button id="join-room" type="button" class="secondary">Join room</button>
+      </div>
+      <p id="code-error" class="field-error" role="alert"></p>
+      <p id="form-error" class="field-error" role="alert"></p>
+    </section>
+
+    <section class="facts" aria-labelledby="facts-title">
+      <h2 id="facts-title">Where the bytes go</h2>
+      <dl>
+        <div>
+          <dt>On the direct line</dt>
+          <dd>Chat and files, after the browsers find each other. On a normal home or office network that path stays local.</dd>
+        </div>
+        <div>
+          <dt>Through a public broker</dt>
+          <dd>Only the introduction: who is in the room, and the call setup. With a passphrase, the broker cannot read the conversation.</dd>
+        </div>
+        <div>
+          <dt>Not included</dt>
+          <dd>There is no relay. If the Wi-Fi isolates clients from each other, the page says the direct line failed.</dd>
+        </div>
+      </dl>
+    </section>
+  </main>
+
+  <section id="view-room" class="room" hidden>
+    <header class="top">
+      <div class="brand">
+        <p class="mark">LAN Chat</p>
+        <h1><span class="sr-only">Room </span><span id="room-label">-----</span></h1>
+      </div>
+      <p class="signal">
+        <span id="signal-lamp" class="lamp" data-state="connecting" aria-hidden="true"></span>
+        <span id="signal-text">Opening the room…</span>
+        <button id="retry-signal" type="button" class="texty" hidden>Retry</button>
+      </p>
+      <p id="privacy-flag" class="flag">Open room</p>
+      <label class="name-edit">
+        <span class="sr-only">Your name</span>
+        <input id="your-name" maxlength="32" autocomplete="nickname">
+      </label>
+      <div class="top-actions">
+        <button id="copy-code" type="button" class="secondary">Copy code</button>
+        <button id="copy-link" type="button" class="secondary">Copy link</button>
+        <button id="leave-room" type="button" class="ghost">Leave</button>
+      </div>
+    </header>
+
+    <div class="log-wrap">
+      <p id="empty-log" class="empty">Share the room code with someone on the same network. Messages show up here.</p>
+      <ol id="log"></ol>
+      <button id="jump" type="button" hidden>New messages</button>
+    </div>
+
+    <aside class="people" aria-labelledby="people-heading">
+      <h2 id="people-heading">On this line</h2>
+      <ul id="people-list"></ul>
+    </aside>
+
+    <form id="composer" class="composer">
+      <label class="sr-only" for="draft">Message</label>
+      <textarea id="draft" rows="1" maxlength="4000" placeholder="Message the room"></textarea>
+      <div class="composer-bar">
+        <p class="hint" id="composer-hint">Enter to send. Shift+Enter for a new line. Files go only to people already connected, up to 20 MB.</p>
+        <div class="composer-actions">
+          <button id="attach" type="button" class="secondary">Attach file</button>
+          <button id="send" type="submit">Send</button>
+        </div>
+      </div>
+      <input id="file-input" class="sr-only" type="file" aria-label="Choose a file to send">
+    </form>
+  </section>
+
+  <noscript>LAN Chat needs JavaScript. It runs in the browser after this page loads.</noscript>
+  <script src="vendor/mqtt.min.js"></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
