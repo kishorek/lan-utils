@@ -1,784 +1,441 @@
-import {
-  HISTORY_LIMIT,
-  MAX_FILE_BYTES,
-  MAX_TEXT,
-  FILE_CHUNK,
-  buildRoomUrl,
-  cleanName,
-  decodeBase64,
-  deriveKey,
-  encodeBase64,
-  formatBytes,
-  formatRoomCode,
-  isPeerId,
-  isRoomCode,
-  normalizeRoomCode,
-  randomRoomCode,
-  readRoomLocation,
-  safeFileName,
-} from "./codec.js";
-import { createMesh } from "./mesh.js";
-import { connectSignal } from "./signal.js";
+import { cleanName, deriveKey, randomRoomCode, readRoomLocation } from "./codec.js";
+import { createHub } from "./hub.js";
+import { drawQr } from "./qrdraw.js";
+import { createSession } from "./session.js";
+import { netTools } from "./tools/net.js";
+import { roomTools } from "./tools/room.js";
+import { shareTools } from "./tools/share.js";
+import { talkTools } from "./tools/talk.js";
+import { el } from "./dom.js";
 
-const NAME_KEY = "lan-chat-name";
-const ACTIVE_KEY = "lan-chat-active";
+const DEVICE_KEY = "lan-utils-devices";
+const MAP_KEY = "lan-utils-map";
+const NAME_KEY = "lan-utils-name";
+const TOOL_KEY = "lan-utils-tool";
 
-const lobby = document.querySelector("#view-lobby");
-const roomView = document.querySelector("#view-room");
-const nameInput = document.querySelector("#name");
-const passInput = document.querySelector("#passphrase");
-const codeInput = document.querySelector("#room-code");
-const nameError = document.querySelector("#name-error");
-const codeError = document.querySelector("#code-error");
-const formError = document.querySelector("#form-error");
-const startButton = document.querySelector("#start-room");
-const joinButton = document.querySelector("#join-room");
-const roomLabel = document.querySelector("#room-label");
-const copyCodeButton = document.querySelector("#copy-code");
-const copyLinkButton = document.querySelector("#copy-link");
-const leaveButton = document.querySelector("#leave-room");
-const signalLamp = document.querySelector("#signal-lamp");
-const signalText = document.querySelector("#signal-text");
-const retryButton = document.querySelector("#retry-signal");
-const privacyFlag = document.querySelector("#privacy-flag");
-const peopleList = document.querySelector("#people-list");
-const log = document.querySelector("#log");
-const emptyLog = document.querySelector("#empty-log");
-const jumpButton = document.querySelector("#jump");
-const announce = document.querySelector("#announce");
-const yourName = document.querySelector("#your-name");
-const draft = document.querySelector("#draft");
-const attachButton = document.querySelector("#attach");
-const fileInput = document.querySelector("#file-input");
-const sendButton = document.querySelector("#send");
-const composer = document.querySelector("#composer");
+const nameInput = document.querySelector("#your-name");
+const passphraseInput = document.querySelector("#passphrase");
+const passHint = document.querySelector("#pass-hint");
+const live = document.querySelector("#announce");
+const banner = document.querySelector("#banner");
+const bannerText = document.querySelector("#banner-text");
+const nav = document.querySelector("#nav");
+const main = document.querySelector("#tool");
+const lamp = document.querySelector("#pair-lamp");
+const pairText = document.querySelector("#pair-text");
+const pairNames = document.querySelector("#pair-names");
+const dialog = document.querySelector("#pair-dialog");
+const codeBox = document.querySelector("#pair-code");
+const codeLabel = document.querySelector("#pair-code-label");
+const inputBox = document.querySelector("#pair-input");
+const pairError = document.querySelector("#pair-error");
+const pairHosts = document.querySelector("#pair-hosts");
+const pairQr = document.querySelector("#pair-qr");
+const pairVideo = document.querySelector("#pair-video");
 
-const timeFormat = new Intl.DateTimeFormat(undefined, {
-  hour: "numeric",
-  minute: "2-digit",
+const located = readRoomLocation(location.href);
+let roomId = located.room || randomRoomCode();
+let key = null;
+let sealed = false;
+let current = "chat";
+let unmount = () => {};
+let bannerTimer = 0;
+let scanStream = null;
+let scanFrame = 0;
+
+const state = {
+  chat: [],
+  clips: [],
+  announcements: [],
+  note: { text: "", rev: 0, name: "" },
+  snippets: [],
+  work: [],
+  transfers: [],
+  board: [],
+  slides: {
+    items: [{ id: "first", title: "First slide", body: "" }],
+    index: 0,
+    live: false,
+    blackout: false,
+    owner: "",
+  },
+  devices: loadJson(DEVICE_KEY, []),
+  map: loadJson(MAP_KEY, { nodes: [], links: [], updated: 0 }),
+  speed: { id: "", status: "idle", ms: 0, bytes: 0, mbps: 0, stability: "", maxGap: 0, kind: "", error: "" },
+  probe: { mbps: 0, status: "idle" },
+  pings: {},
+  screen: null,
+  roster: null,
+  pairingCode: "",
+};
+
+if (!Array.isArray(state.devices)) state.devices = [];
+if (!state.map || !Array.isArray(state.map.nodes)) state.map = { nodes: [], links: [], updated: 0 };
+if (!Array.isArray(state.map.links)) state.map.links = [];
+
+nameInput.value = localStorage.getItem(NAME_KEY) || "";
+if (located.pass) passphraseInput.value = located.pass;
+
+const session = createSession({
+  name: () => nameInput.value,
+  getKey: () => key,
+  describe: () => ({ room: roomId, locked: Boolean(key) }),
+  onOffer: async (payload) => {
+    if (payload.room) roomId = payload.room;
+    if (sealed) return;
+    if (payload.locked) {
+      const pass = passphraseInput.value;
+      if (!pass) return;
+      key = await deriveKey(pass, roomId);
+    }
+    sealPassphrase();
+  },
 });
 
-let session = null;
-let stick = true;
+const messageListeners = new Set();
+const binaryListeners = new Set();
 
-function setError(node, message) {
-  node.textContent = message || "";
-}
-
-function say(text) {
-  announce.textContent = "";
-  announce.textContent = text;
-}
-
-function storedName() {
-  return cleanName(localStorage.getItem(NAME_KEY) || "");
-}
-
-function rememberName(name) {
-  localStorage.setItem(NAME_KEY, name);
-}
-
-function routeOf(href) {
-  return readRoomLocation(href || location.href);
-}
-
-function showLobby() {
-  roomView.hidden = true;
-  lobby.hidden = false;
-  document.body.classList.remove("in-room");
-  document.title = "LAN Chat";
-  nameInput.value = storedName();
-  const route = routeOf();
-  if (isRoomCode(route.room)) codeInput.value = formatRoomCode(route.room);
-  if (route.pass && !passInput.value) passInput.value = route.pass;
-}
-
-function showRoom() {
-  lobby.hidden = true;
-  roomView.hidden = false;
-  document.body.classList.add("in-room");
-  draft.focus();
-}
-
-async function copyText(text) {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.left = "-9999px";
-    document.body.appendChild(area);
-    area.select();
-    let ok = false;
-    try {
-      ok = document.execCommand("copy");
-    } catch {
-      ok = false;
-    }
-    area.remove();
-    return ok;
-  }
-}
-
-function flash(button, next) {
-  const previous = button.textContent;
-  button.textContent = next;
+function announce(text) {
+  if (!text) return;
+  live.textContent = "";
   setTimeout(() => {
-    if (button.textContent === next) button.textContent = previous;
-  }, 1400);
+    live.textContent = text;
+  }, 20);
 }
 
-function createSession({ room, pass, name }) {
-  const peerId = crypto.randomUUID();
-  const abort = new AbortController();
-  const listen = { signal: abort.signal };
-  let key = null;
-  let signal = null;
-  let mesh = null;
-  let closed = false;
-  let unread = 0;
-  let warnedSolo = false;
-  let displayName = name;
-  let heart = 0;
-  let stale = 0;
-  const presence = new Map();
-  const seen = new Set();
-  const transcript = [];
-  const files = new Map();
-  const announced = new Set();
-  const decryptWarned = new Set();
-  const fileRows = new Map();
-
-  const api = {
-    async start() {
-      if (pass) {
-        privacyFlag.textContent = "Encrypted";
-        signalText.textContent = "Locking the room…";
-        key = await deriveKey(pass, room);
-      } else {
-        privacyFlag.textContent = "Open room";
-      }
-      roomLabel.textContent = formatRoomCode(room);
-      yourName.value = name;
-      document.title = `LAN Chat · ${formatRoomCode(room)}`;
-      const share = buildRoomUrl(location.href, room, pass);
-      history.replaceState(null, "", share);
-      sessionStorage.setItem(ACTIVE_KEY, room);
-      renderPeople();
-
-      mesh = createMesh({
-        peerId,
-        getKey: () => key,
-        sendSignal(to, body) {
-          signal?.publishDirect(to, body);
-        },
-        onPeer() {
-          renderPeople();
-        },
-        onMessage: handleMeshMessage,
-      });
-
-      signal = connectSignal({
-        roomId: room,
-        peerId,
-        name: displayName,
-        onStatus: setSignal,
-        onPresence: handlePresence,
-        onDirect(message) {
-          mesh.handleSignal(message.from, message);
-        },
-      });
-      signal.start();
-
-      heart = setInterval(() => signal.publishPresence(), 8000);
-      stale = setInterval(dropStale, 5000);
-      showRoom();
-    },
-    close() {
-      if (closed) return;
-      closed = true;
-      clearInterval(heart);
-      clearInterval(stale);
-      abort.abort();
-      signal?.close();
-      mesh?.close();
-      sessionStorage.removeItem(ACTIVE_KEY);
-    },
-    retry() {
-      signal?.retry();
-    },
-    shareUrl() {
-      return buildRoomUrl(location.href, room, pass).href;
-    },
-    code: room,
-  };
-
-  function setSignal({ state, detail }) {
-    signalLamp.dataset.state = state;
-    signalText.textContent = detail;
-    retryButton.hidden = state !== "down";
-    renderPeople();
-  }
-
-  function handlePresence(data) {
-    if (data.type === "leave") {
-      const known = presence.get(data.peerId);
-      if (known && data.gen && known.gen !== data.gen) return;
-      dropPeer(data.peerId);
-      return;
-    }
-    if (data.type !== "join") return;
-    const peerName = cleanName(data.name) || "Someone";
-    presence.set(data.peerId, { name: peerName, gen: data.gen || 0, last: Date.now() });
-    mesh.ensure(data.peerId, peerName);
-    announceJoin(data.peerId);
-  }
-
-  function dropStale() {
-    const now = Date.now();
-    for (const [id, info] of presence) {
-      if (now - info.last < 22000) continue;
-      const link = mesh.list().find((peer) => peer.id === id);
-      if (link?.state === "direct") continue;
-      dropPeer(id);
-    }
-  }
-
-  function dropPeer(id) {
-    const info = presence.get(id);
-    const link = mesh.list().find((peer) => peer.id === id);
-    presence.delete(id);
-    mesh.remove(id);
-    if (announced.has(id)) {
-      announced.delete(id);
-      pushSystem(`${info?.name || link?.name || "Someone"} left.`);
-    }
-  }
-
-  async function handleMeshMessage({ peerId: remoteId, event, value }) {
-    if (event === "open") {
-      announceJoin(remoteId);
-      await mesh.sendTo(remoteId, { t: "hello", name: displayName });
-      const recent = transcript
-        .filter((item) => item.kind === "chat")
-        .slice(-HISTORY_LIMIT);
-      for (const item of recent) {
-        await mesh.sendTo(remoteId, {
-          t: "backlog",
-          id: item.id,
-          from: item.from,
-          name: item.name,
-          text: item.text,
-          ts: item.ts,
-        });
-      }
-      return;
-    }
-    if (event === "decrypt-fail") {
-      if (decryptWarned.has(remoteId)) return;
-      decryptWarned.add(remoteId);
-      const remote = mesh.list().find((peer) => peer.id === remoteId);
-      pushSystem(
-        pass
-          ? `${remote?.name || "Someone"} is using a different passphrase, so their messages can't be read.`
-          : `${remote?.name || "Someone"} is using a passphrase. Add the same one and rejoin to read the room.`
-      );
-      return;
-    }
-    if (event !== "data" || !value || typeof value !== "object") return;
-    if (value.t === "hello" || value.t === "rename") {
-      const peerName = cleanName(value.name);
-      if (!peerName) return;
-      const info = presence.get(remoteId);
-      if (info) info.name = peerName;
-      mesh.ensure(remoteId, peerName);
-      announceJoin(remoteId);
-      return;
-    }
-    if (value.t === "chat" || value.t === "backlog") {
-      acceptChat(value, remoteId, value.t === "backlog");
-    }
-    if (value.t === "file-begin") acceptFileBegin(value, remoteId);
-    if (value.t === "file-chunk") acceptFileChunk(value);
-  }
-
-  function knownName(id) {
-    const info = presence.get(id);
-    if (info?.name && info.name !== "Someone") return info.name;
-    const link = mesh.list().find((peer) => peer.id === id);
-    if (link?.name && link.name !== "Someone") return link.name;
-    return "";
-  }
-
-  function announceJoin(id) {
-    if (announced.has(id)) return;
-    const link = mesh.list().find((peer) => peer.id === id);
-    if (!link || link.state !== "direct") return;
-    const peerName = knownName(id);
-    if (!peerName) return;
-    announced.add(id);
-    pushSystem(`${peerName} joined.`);
-  }
-
-  function acceptChat(value, remoteId, silent) {
-    if (!value.id || seen.has(value.id)) return;
-    const text = String(value.text || "").slice(0, MAX_TEXT);
-    if (!text.trim()) return;
-    const entry = {
-      kind: "chat",
-      id: String(value.id),
-      from: isPeerId(value.from) ? value.from : remoteId,
-      name: cleanName(value.name) || "Someone",
-      text,
-      ts: Number(value.ts) || Date.now(),
-      self: value.from === peerId,
-    };
-    commit(entry);
-    if (silent || entry.self) return;
-    say(`${entry.name}: ${entry.text}`);
-    if (document.hidden) {
-      unread += 1;
-      document.title = `(${unread}) LAN Chat · ${formatRoomCode(room)}`;
-    }
-  }
-
-  function acceptFileBegin(value, remoteId) {
-    if (!value.id || files.has(value.id)) return;
-    const size = Number(value.size) || 0;
-    if (size < 0 || size > MAX_FILE_BYTES) return;
-    const record = {
-      id: String(value.id),
-      name: safeFileName(value.fileName),
-      mime: String(value.mime || "application/octet-stream").slice(0, 120),
-      size,
-      n: Math.max(1, Number(value.n) || 1),
-      chunks: new Array(Math.max(1, Number(value.n) || 1)),
-      got: 0,
-      sender: cleanName(value.sender) || "Someone",
-      from: remoteId,
-    };
-    files.set(record.id, record);
-    const row = pushFileRow(record, "Receiving…");
-    fileRows.set(record.id, row);
-  }
-
-  function acceptFileChunk(value) {
-    const record = files.get(value.id);
-    if (!record || record.done) return;
-    const index = Number(value.i);
-    if (!Number.isInteger(index) || index < 0 || index >= record.n) return;
-    if (record.chunks[index]) return;
-    let bytes;
-    try {
-      bytes = decodeBase64(String(value.d || ""));
-    } catch {
-      return;
-    }
-    record.chunks[index] = bytes;
-    record.got += 1;
-    const row = fileRows.get(record.id);
-    if (row) row.status.textContent = `Receiving ${record.got} of ${record.n}`;
-    if (record.got < record.n) return;
-    const blob = new Blob(record.chunks, { type: record.mime });
-    record.done = true;
-    record.chunks = null;
-    const url = URL.createObjectURL(blob);
-    if (row) {
-      row.status.textContent = formatBytes(record.size);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = record.name;
-      link.textContent = "Download";
-      row.actions.append(link);
-    }
-    say(`${record.sender} sent ${record.name}`);
-  }
-
-  function commit(entry) {
-    if (seen.has(entry.id)) return;
-    seen.add(entry.id);
-    transcript.push(entry);
-    emptyLog.hidden = true;
-    const shouldStick = stick;
-    log.append(renderEntry(entry));
-    if (shouldStick) log.scrollTop = log.scrollHeight;
-    else jumpButton.hidden = false;
-  }
-
-  function pushSystem(text) {
-    const entry = {
-      kind: "system",
-      id: crypto.randomUUID(),
-      text,
-      ts: Date.now(),
-    };
-    commit(entry);
-    say(text);
-  }
-
-  function pushFileRow(record, statusText) {
-    emptyLog.hidden = true;
-    const row = document.createElement("li");
-    row.className = "msg file-msg";
-    const time = document.createElement("time");
-    time.dateTime = new Date().toISOString();
-    time.textContent = timeFormat.format(new Date());
-    const body = document.createElement("div");
-    const who = document.createElement("div");
-    who.className = "who";
-    who.textContent = record.sender;
-    const title = document.createElement("p");
-    title.className = "file-name";
-    title.textContent = record.name;
-    const status = document.createElement("p");
-    status.className = "file-status";
-    status.textContent = statusText;
-    const actions = document.createElement("p");
-    actions.className = "file-actions";
-    body.append(who, title, status, actions);
-    row.append(time, body);
-    const shouldStick = stick;
-    log.append(row);
-    if (shouldStick) log.scrollTop = log.scrollHeight;
-    else jumpButton.hidden = false;
-    return { status, actions, row };
-  }
-
-  function renderEntry(entry) {
-    const row = document.createElement("li");
-    if (entry.kind === "system") {
-      row.className = "msg system";
-      const time = document.createElement("time");
-      time.dateTime = new Date(entry.ts).toISOString();
-      time.textContent = timeFormat.format(entry.ts);
-      row.append(time, document.createTextNode(` ${entry.text}`));
-      return row;
-    }
-    row.className = entry.self ? "msg self" : "msg";
-    const time = document.createElement("time");
-    time.dateTime = new Date(entry.ts).toISOString();
-    time.textContent = timeFormat.format(entry.ts);
-    const body = document.createElement("div");
-    const who = document.createElement("div");
-    who.className = "who";
-    who.textContent = entry.self ? `${entry.name} · you` : entry.name;
-    const text = document.createElement("p");
-    text.textContent = entry.text;
-    body.append(who, text);
-    row.append(time, body);
-    return row;
-  }
-
-  function renderPeople() {
-    peopleList.replaceChildren();
-    const you = document.createElement("li");
-    const youLamp = document.createElement("span");
-    youLamp.className = "lamp";
-    youLamp.setAttribute("aria-hidden", "true");
-    youLamp.dataset.state = signalLamp.dataset.state === "up" ? "direct" : "linking";
-    const youText = document.createElement("span");
-    youText.className = "person-name";
-    youText.textContent = yourName.value || name;
-    const youSub = document.createElement("span");
-    youSub.className = "person-sub";
-    youSub.textContent = "This device";
-    you.append(youLamp, youText, youSub);
-    peopleList.append(you);
-
-    const others = mesh ? mesh.list() : [];
-    for (const peer of others) {
-      if (peer.state === "gone") continue;
-      const item = document.createElement("li");
-      const lamp = document.createElement("span");
-      lamp.className = "lamp";
-      lamp.setAttribute("aria-hidden", "true");
-      lamp.dataset.state = peer.state;
-      const label = document.createElement("span");
-      label.className = "person-name";
-      label.textContent = peer.name;
-      const sub = document.createElement("span");
-      sub.className = "person-sub";
-      sub.textContent = peer.detail;
-      item.append(lamp, label, sub);
-      peopleList.append(item);
-    }
-    const count = others.filter((peer) => peer.state !== "gone").length;
-    peopleList.dataset.count = String(count);
-    document.querySelector("#people-heading").textContent =
-      count === 0 ? "On this line" : `On this line · ${count + 1}`;
-  }
-
-  async function sendChat(text) {
-    const clean = text.slice(0, MAX_TEXT);
-    const entry = {
-      kind: "chat",
-      id: crypto.randomUUID(),
-      from: peerId,
-      name: displayName,
-      text: clean,
-      ts: Date.now(),
-      self: true,
-    };
-    commit(entry);
-    const sent = await mesh.broadcast({
-      t: "chat",
-      id: entry.id,
-      from: peerId,
-      name: entry.name,
-      text: entry.text,
-      ts: entry.ts,
-    });
-    if (sent === 0 && !warnedSolo) {
-      warnedSolo = true;
-      const waiting = mesh.list().some((peer) => peer.state !== "gone");
-      pushSystem(
-        waiting
-          ? "No direct line is open yet. This message stays here and is shared when someone connects."
-          : "You're the only one here so far. This stays on the line for the next person who connects."
-      );
-    }
-  }
-
-  async function sendFile(file) {
-    if (file.size > MAX_FILE_BYTES) {
-      pushSystem(`${safeFileName(file.name)} is over 20 MB. Pick a smaller file.`);
-      return;
-    }
-    const direct = mesh.list().some((peer) => peer.state === "direct");
-    if (!direct) {
-      pushSystem("Nobody is connected yet, so the file stayed on this device.");
-      return;
-    }
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const n = Math.max(1, Math.ceil(bytes.length / FILE_CHUNK));
-    const id = crypto.randomUUID();
-    const sender = displayName;
-    const record = {
-      id,
-      sender,
-      name: safeFileName(file.name),
-      size: file.size,
-    };
-    const row = pushFileRow(record, "Sending…");
-    await mesh.broadcast({
-      t: "file-begin",
-      id,
-      sender,
-      fileName: record.name,
-      mime: file.type || "application/octet-stream",
-      size: file.size,
-      n,
-      ts: Date.now(),
-    });
-    for (let index = 0; index < n; index += 1) {
-      const slice = bytes.subarray(index * FILE_CHUNK, Math.min(bytes.length, (index + 1) * FILE_CHUNK));
-      await mesh.broadcast({
-        t: "file-chunk",
-        id,
-        i: index,
-        n,
-        d: encodeBase64(slice),
-      });
-      row.status.textContent = `Sending ${index + 1} of ${n}`;
-    }
-    row.status.textContent = `Sent · ${formatBytes(file.size)}`;
-  }
-
-  yourName.addEventListener("change", () => {
-    const next = cleanName(yourName.value);
-    if (!next) {
-      yourName.value = displayName;
-      return;
-    }
-    displayName = next;
-    rememberName(next);
-    yourName.value = next;
-    signal.updateName(next);
-    mesh.broadcast({ t: "rename", name: next }).catch(() => {});
-    renderPeople();
-  }, listen);
-
-  composer.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const text = draft.value;
-    if (!text.trim()) return;
-    if (text.length > MAX_TEXT) {
-      pushSystem("That message is over 4,000 characters.");
-      return;
-    }
-    draft.value = "";
-    draft.style.height = "auto";
-    sendButton.disabled = true;
-    try {
-      await sendChat(text);
-    } finally {
-      sendButton.disabled = false;
-      draft.focus();
-    }
-  }, listen);
-
-  attachButton.addEventListener("click", () => fileInput.click(), listen);
-  fileInput.addEventListener("change", async () => {
-    const file = fileInput.files && fileInput.files[0];
-    fileInput.value = "";
-    if (!file) return;
-    attachButton.disabled = true;
-    try {
-      await sendFile(file);
-    } finally {
-      attachButton.disabled = false;
-    }
-  }, listen);
-
-  log.addEventListener("scroll", () => {
-    stick = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-    if (stick) jumpButton.hidden = true;
-  }, listen);
-  jumpButton.addEventListener("click", () => {
-    log.scrollTop = log.scrollHeight;
-    stick = true;
-    jumpButton.hidden = true;
-    draft.focus();
-  }, listen);
-
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && session === api) {
-      unread = 0;
-      document.title = `LAN Chat · ${formatRoomCode(room)}`;
-    }
-  }, listen);
-
-  return api;
+function showBanner(text) {
+  bannerText.textContent = text;
+  banner.hidden = false;
+  announce(text);
+  clearTimeout(bannerTimer);
+  bannerTimer = setTimeout(() => {
+    banner.hidden = true;
+  }, 8000);
 }
 
-function validate(mode) {
-  const name = cleanName(nameInput.value);
-  const pass = passInput.value;
-  const room = normalizeRoomCode(codeInput.value);
-  setError(nameError, "");
-  setError(codeError, "");
-  setError(formError, "");
-  if (!name) {
-    setError(nameError, "Add a name so other people can tell you apart.");
-    nameInput.focus();
-    return null;
-  }
-  if (pass.length > 200) {
-    setError(formError, "Use a passphrase under 200 characters.");
-    passInput.focus();
-    return null;
-  }
-  if (mode === "join" && !isRoomCode(room)) {
-    setError(codeError, "Enter the room code. It looks like 10 letters and numbers.");
-    codeInput.focus();
-    return null;
-  }
-  if (!window.isSecureContext) {
-    setError(formError, "Open this page over localhost or https. The browser blocks the direct line otherwise.");
-    return null;
-  }
-  return { name, pass, room: mode === "join" ? room : randomRoomCode() };
+function persistDevices() {
+  localStorage.setItem(DEVICE_KEY, JSON.stringify(state.devices));
 }
 
-async function enter(mode) {
-  if (session) return;
-  const fields = validate(mode);
-  if (!fields) return;
-  startButton.disabled = true;
-  joinButton.disabled = true;
-  const previousStart = startButton.textContent;
-  const previousJoin = joinButton.textContent;
-  if (mode === "start") startButton.textContent = "Starting…";
-  else joinButton.textContent = "Joining…";
+function persistMap() {
+  localStorage.setItem(MAP_KEY, JSON.stringify(state.map));
+}
+
+function peersForUi() {
+  const direct = session.list().map((peer) => ({ ...peer, direct: true }));
+  const map = new Map(direct.map((peer) => [peer.id, peer]));
+  for (const person of state.roster || []) {
+    if (!person?.id || person.id === session.localId || map.has(person.id)) continue;
+    map.set(person.id, { ...person, direct: false });
+  }
+  return [...map.values()];
+}
+
+function changed(id) {
+  const tool = tools.find((item) => item.id === id);
+  if (tool && tool.id === current) tool.refresh();
+  renderStatus();
+}
+
+const ctx = {
+  state,
+  send: (obj) => session.publish(obj),
+  sendTo: (id, obj) => session.sendTo(id, obj),
+  sendBinary: (id, bytes) => session.sendBinary(id, bytes),
+  peers: peersForUi,
+  directPeers: () => session.list().map((peer) => ({ ...peer, direct: true })),
+  get localId() {
+    return session.localId;
+  },
+  changed,
+  listen(fn) {
+    messageListeners.add(fn);
+  },
+  listenBinary(fn) {
+    binaryListeners.add(fn);
+  },
+  transfers: null,
+  openPair() {
+    pairError.textContent = "";
+    dialog.showModal();
+  },
+  setTool,
+  replaceMedia: (video, audio) => session.replaceMedia(video, audio),
+  disconnect(id) {
+    session.disconnect(id);
+    renderStatus();
+    changed(current);
+  },
+  name: () => cleanName(nameInput.value) || "This device",
+  announce,
+  showBanner,
+  isHost: () => session.isHost,
+  persistDevices,
+  persistMap,
+};
+
+ctx.transfers = createHub({
+  send: (message) => session.publish(message),
+  sendTo: (id, message) => session.sendTo(id, message),
+  state,
+  changed,
+});
+
+const tools = [...talkTools(), ...shareTools(), ...roomTools(), ...netTools()];
+for (const tool of tools) tool.attach(ctx);
+
+session.on((event) => {
+  if (event.type === "message") {
+    const message = event.message;
+    if (message?.t === "roster" && Array.isArray(message.people)) {
+      state.roster = message.people;
+      changed(current);
+      return;
+    }
+    ctx.transfers.onMessage(message);
+    for (const listener of messageListeners) listener(message);
+    return;
+  }
+  if (event.type === "binary") {
+    for (const listener of binaryListeners) listener(event);
+    return;
+  }
+  if (event.type === "track") {
+    if (!state.screen || state.screen.from !== event.from) {
+      state.screen = { from: event.from, name: event.name || "Device", stream: new MediaStream() };
+    }
+    const tracks = state.screen.stream.getTracks();
+    if (!tracks.includes(event.track)) state.screen.stream.addTrack(event.track);
+    state.screen.name = event.name || state.screen.name;
+    changed("screen");
+    announce(`${state.screen.name} is sharing a screen`);
+    return;
+  }
+  if (event.type === "bad-key") {
+    showBanner("The passphrase does not match. Pair again with the same passphrase.");
+  }
+  if (event.type === "status" && event.text) announce(event.text);
+  if (event.type === "link") onLink();
+  renderStatus();
+  changed(current);
+});
+
+function renderStatus() {
+  const direct = session.list();
+  const connected = direct.filter((peer) => peer.state === "connected");
+  const failed = direct.filter((peer) => peer.state === "failed");
+  const stateName = connected.length ? "connected" : failed.length ? "failed" : direct.length ? "connecting" : "idle";
+  lamp.dataset.state = stateName;
+  if (connected.length) pairText.textContent = `Direct line · ${connected.length} ${connected.length === 1 ? "device" : "devices"}`;
+  else if (failed.length) pairText.textContent = "No direct path";
+  else if (direct.length) pairText.textContent = "Finding a local path";
+  else pairText.textContent = "Not paired";
+  pairNames.textContent = peersForUi().map((peer) => peer.name).join(", ");
+}
+
+function renderNav() {
+  const groups = [];
+  for (const tool of tools) {
+    let group = groups.find((item) => item.name === tool.group);
+    if (!group) {
+      group = { name: tool.group, tools: [] };
+      groups.push(group);
+    }
+    group.tools.push(tool);
+  }
+  nav.replaceChildren(...groups.map((group) => el("div", { class: "nav-group" },
+    el("p", { class: "nav-label", text: group.name }),
+    ...group.tools.map((tool) => el("button", {
+      type: "button",
+      class: "nav-btn",
+      text: tool.title,
+      title: tool.summary,
+      "aria-current": tool.id === current ? "page" : null,
+      onClick: () => setTool(tool.id, true),
+    })))));
+}
+
+function setTool(id, focus) {
+  const tool = tools.find((item) => item.id === id) || tools[0];
+  current = tool.id;
+  unmount();
+  unmount = tool.mount(main, ctx) || (() => {});
   try {
-    rememberName(fields.name);
-    const next = createSession(fields);
-    session = next;
-    await next.start();
+    sessionStorage.setItem(TOOL_KEY, current);
+  } catch {
+    /* private mode */
+  }
+  renderNav();
+  if (focus) main.focus();
+}
+
+async function onLink() {
+  try {
+    if (state.note.text) await session.publish({ t: "note", text: state.note.text, rev: state.note.rev || Date.now() });
+    if (state.board.length) await session.publish({ t: "board-sync", ops: state.board.slice(-400) });
+    if (state.devices.length) await session.publish({ t: "devices", items: state.devices });
+    if (state.slides.owner === session.localId && state.slides.live) {
+      await session.publish({ t: "slides", ...state.slides });
+    }
+  } catch {
+    /* a bad passphrase surfaces on the next message */
+  }
+}
+
+async function lockFromForm() {
+  if (sealed) return;
+  const pass = passphraseInput.value;
+  if (pass) key = await deriveKey(pass, roomId);
+  sealPassphrase();
+}
+
+function sealPassphrase() {
+  sealed = true;
+  passphraseInput.disabled = true;
+  passHint.textContent = key
+    ? "Messages on this page use the passphrase from before the first pairing code."
+    : "This session has no passphrase. Reload the page to start again with one.";
+}
+
+function showCode(result, label) {
+  state.pairingCode = result.code;
+  codeBox.value = result.code;
+  codeLabel.textContent = label;
+  const local = result.hosts
+    ? `Local addresses in this code: ${result.hosts}.`
+    : "No local address was found. Pairing may fail on this network.";
+  pairQr.hidden = false;
+  try {
+    drawQr(pairQr, result.code);
+    pairHosts.textContent = local;
+  } catch {
+    pairQr.hidden = true;
+    pairHosts.textContent = `${local} This code is too long for a QR image. Copy the text.`;
+  }
+}
+
+async function busy(button, work) {
+  button.disabled = true;
+  try {
+    await work();
   } catch (error) {
-    console.error(error);
-    session?.close();
-    session = null;
-    setError(formError, "Could not open the room. Reload the page and try again.");
-    showLobby();
+    pairError.textContent = error?.message || "That pairing step failed.";
   } finally {
-    startButton.disabled = false;
-    joinButton.disabled = false;
-    startButton.textContent = previousStart;
-    joinButton.textContent = previousJoin;
+    button.disabled = false;
   }
 }
 
-startButton.addEventListener("click", () => enter("start"));
-joinButton.addEventListener("click", () => enter("join"));
-codeInput.addEventListener("keydown", (event) => {
-  if (event.key === "Enter") {
-    event.preventDefault();
-    enter("join");
+function stopScan() {
+  cancelAnimationFrame(scanFrame);
+  scanFrame = 0;
+  if (scanStream) {
+    for (const track of scanStream.getTracks()) track.stop();
+    scanStream = null;
   }
-});
-nameInput.addEventListener("keydown", (event) => {
-  if (event.key === "Enter") {
-    event.preventDefault();
-    enter(isRoomCode(codeInput.value) ? "join" : "start");
-  }
-});
-
-copyCodeButton.addEventListener("click", async () => {
-  if (!session) return;
-  const ok = await copyText(formatRoomCode(session.code));
-  flash(copyCodeButton, ok ? "Copied" : "Copy failed");
-});
-
-copyLinkButton.addEventListener("click", async () => {
-  if (!session) return;
-  const ok = await copyText(session.shareUrl());
-  flash(copyLinkButton, ok ? "Copied" : "Copy failed");
-});
-
-retryButton.addEventListener("click", () => session?.retry());
-
-leaveButton.addEventListener("click", () => {
-  session?.close();
-  session = null;
-  stick = true;
-  log.replaceChildren();
-  emptyLog.hidden = false;
-  jumpButton.hidden = true;
-  draft.value = "";
-  history.replaceState(null, "", location.pathname);
-  showLobby();
-  nameInput.focus();
-});
-
-draft.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.shiftKey) {
-    event.preventDefault();
-    composer.requestSubmit();
-  }
-});
-
-draft.addEventListener("input", () => {
-  draft.style.height = "auto";
-  draft.style.height = `${Math.min(draft.scrollHeight, 160)}px`;
-});
-
-const initial = routeOf();
-if (storedName()) nameInput.value = storedName();
-if (isRoomCode(initial.room)) codeInput.value = formatRoomCode(initial.room);
-if (initial.pass) passInput.value = initial.pass;
-
-if (
-  isRoomCode(initial.room) &&
-  storedName() &&
-  sessionStorage.getItem(ACTIVE_KEY) === initial.room
-) {
-  enter("join");
-} else if (isRoomCode(initial.room)) {
-  codeInput.focus();
-} else {
-  nameInput.focus();
+  pairVideo.srcObject = null;
+  pairVideo.hidden = true;
 }
+
+document.querySelector("#pair-open").addEventListener("click", () => ctx.openPair());
+document.querySelector("#open-pair")?.addEventListener("click", () => ctx.openPair());
+document.querySelector("#pair-close").addEventListener("click", () => dialog.close());
+dialog.addEventListener("close", stopScan);
+document.querySelector("#banner-dismiss").addEventListener("click", () => {
+  banner.hidden = true;
+});
+
+document.querySelector("#pair-create").addEventListener("click", (event) => {
+  busy(event.currentTarget, async () => {
+    pairError.textContent = "";
+    pairHosts.textContent = "Gathering a local address…";
+    await lockFromForm();
+    const result = await session.createOffer();
+    showCode(result, "Give this code to one device. Create another code for the next device.");
+  });
+});
+
+document.querySelector("#pair-join").addEventListener("click", (event) => {
+  busy(event.currentTarget, async () => {
+    pairError.textContent = "";
+    pairHosts.textContent = "Gathering a local address…";
+    const result = await session.createAnswer(inputBox.value);
+    showCode(result, "Paste this answer on the device that created the code.");
+  });
+});
+
+document.querySelector("#pair-accept").addEventListener("click", (event) => {
+  busy(event.currentTarget, async () => {
+    pairError.textContent = "";
+    await session.acceptAnswer(inputBox.value);
+    pairHosts.textContent = "Answer accepted. The direct line opens in a moment.";
+    inputBox.value = "";
+  });
+});
+
+document.querySelector("#pair-copy").addEventListener("click", async () => {
+  if (!codeBox.value) return;
+  try {
+    await navigator.clipboard.writeText(codeBox.value);
+    announce("Pairing code copied");
+  } catch {
+    codeBox.focus();
+    codeBox.select();
+  }
+});
+
+document.querySelector("#pair-scan").addEventListener("click", async () => {
+  stopScan();
+  if (!navigator.mediaDevices?.getUserMedia || typeof jsQR !== "function") {
+    pairError.textContent = "Scanning is not available. Paste the code instead.";
+    return;
+  }
+  try {
+    scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+  } catch {
+    pairError.textContent = "The camera is not available. Paste the code instead.";
+    return;
+  }
+  pairVideo.srcObject = scanStream;
+  pairVideo.hidden = false;
+  const canvas = document.createElement("canvas");
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  const tick = () => {
+    if (!scanStream) return;
+    if (pairVideo.readyState >= 2) {
+      canvas.width = pairVideo.videoWidth;
+      canvas.height = pairVideo.videoHeight;
+      context.drawImage(pairVideo, 0, 0);
+      const image = context.getImageData(0, 0, canvas.width, canvas.height);
+      const found = jsQR(image.data, image.width, image.height);
+      if (found?.data) {
+        inputBox.value = found.data;
+        stopScan();
+        announce("QR code read");
+        return;
+      }
+    }
+    scanFrame = requestAnimationFrame(tick);
+  };
+  tick();
+});
+
+nameInput.addEventListener("change", () => {
+  try {
+    localStorage.setItem(NAME_KEY, cleanName(nameInput.value));
+  } catch {
+    /* private mode */
+  }
+});
+
+function loadJson(key, fallback) {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) || "");
+    return value ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+const savedTool = sessionStorage.getItem(TOOL_KEY);
+setTool(tools.some((tool) => tool.id === savedTool) ? savedTool : "chat", false);
+renderStatus();
